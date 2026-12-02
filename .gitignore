@@ -1,0 +1,26 @@
+# 包含本机真实 secret 与路径的运行配置（请提交 config.example.json）
+config.json
+*.bak
+*.tmp
+
+# Python 缓存与构建产物
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# 虚拟环境与测试缓存
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# 编辑器与系统文件
+.idea/
+.vscode/
+Thumbs.db
+.DS_Store

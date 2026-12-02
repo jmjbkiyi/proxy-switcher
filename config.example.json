@@ -1,0 +1,39 @@
+{
+  "apps": {
+    "clash-verge": {
+      "name": "Clash Verge",
+      "controller": "http://127.0.0.1:9097",
+      "secret": "your-clash-verge-secret",
+      "exe_path": "C:/Program Files/Clash Verge/clash-verge.exe",
+      "process_name": "clash-verge",
+      "config_dir": "C:/Users/<username>/AppData/Roaming/io.github.clash-verge-rev.clash-verge-rev",
+      "extra_processes": [
+        "verge-mihomo",
+        "verge-mihomo-alpha",
+        "clash-meta"
+      ]
+    },
+    "flclash": {
+      "name": "FlClash",
+      "controller": "http://127.0.0.1:9090",
+      "secret": "proxy-switcher-local",
+      "exe_path": "C:/Program Files/FlClash/FlClash.exe",
+      "process_name": "FlClash",
+      "config_dir": "C:/Users/<username>/AppData/Roaming/com.follow/clash",
+      "extra_processes": [
+        "FlClashCore"
+      ]
+    }
+  },
+  "subscriptions": {
+    "示例订阅A": {
+      "app": "clash-verge",
+      "profile": "your_profile_uid"
+    },
+    "示例订阅B": {
+      "app": "flclash",
+      "profile": "123456789012345678"
+    }
+  },
+  "default_group": "PROXY"
+}

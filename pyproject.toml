@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "proxy-switcher"
+version = "0.2.0"
+description = "统一控制 FlClash 与 Clash Verge 的 CLI 与 MCP Server 工具，专为 AI Agent 设计"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31",
+    "mcp>=2.0.0",
+    "pyyaml>=6.0",
+]
+
+[project.scripts]
+proxy-switcher = "src.cli:main"
+proxy-switcher-mcp = "src.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
