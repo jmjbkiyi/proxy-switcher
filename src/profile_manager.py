@@ -7,6 +7,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import requests
+
 try:
     import yaml  # type: ignore
 except Exception:  # pragma: no cover
@@ -516,3 +518,249 @@ class ProfileManager:
             return result
         result["ok"] = True
         return result
+
+    # ------------------------------------------------------------------ #
+    # 订阅远程同步（直连/代理双通道 + 严格 YAML 校验 + 原子落盘 + 按需重载）
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _get_cv_remote_meta(config_dir: Path, uid: str) -> dict[str, Any] | None:
+        f = config_dir / "profiles.yaml"
+        text = read_text_utf8(f)
+        if not text or yaml is None:
+            return None
+        try:
+            data = yaml.safe_load(text) or {}
+        except Exception:
+            return None
+        if not isinstance(data, dict):
+            return None
+        for item in data.get("items") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("uid") or "") == str(uid):
+                itype = str(item.get("type") or "").lower()
+                url = str(item.get("url") or "").strip()
+                fname = str(item.get("file") or f"{uid}.yaml").strip()
+                return {
+                    "type": itype,
+                    "url": url,
+                    "yaml_path": config_dir / "profiles" / fname,
+                    "user_agent": "clash-verge/v2.0.0 clash.meta",
+                }
+        return None
+
+    @staticmethod
+    def _get_flclash_remote_meta(config_dir: Path, profile_id: str) -> dict[str, Any] | None:
+        db = config_dir / "database.sqlite"
+        if not safe_exists(db):
+            return None
+        try:
+            con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+            try:
+                cur = con.execute("SELECT id, label, url FROM profiles WHERE id = ?", (profile_id,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                url = str(row[2] or "").strip()
+                return {
+                    "type": "remote" if url else "local",
+                    "url": url,
+                    "yaml_path": config_dir / "profiles" / f"{row[0]}.yaml",
+                    "user_agent": "FlClash/v0.8.90 clash.meta",
+                }
+            finally:
+                con.close()
+        except Exception:
+            return None
+
+    @staticmethod
+    def validate_subscription_yaml(raw_text: str) -> tuple[bool, int, str | None]:
+        """严格校验拉取回来的订阅文本，防止将机场 502 / Cloudflare 拦截页覆盖进本地配置。"""
+        if not raw_text or not raw_text.strip():
+            return False, 0, "订阅返回内容为空"
+        head = raw_text.lstrip()[:200].lower()
+        if head.startswith("<!doctype html") or head.startswith("<html"):
+            return False, 0, "订阅返回了 HTML 网页而非 Clash YAML 配置"
+        if yaml is None:
+            return False, 0, "缺少 PyYAML 依赖，无法校验订阅内容"
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except Exception as exc:
+            return False, 0, f"YAML 解析失败：{exc}"
+        if not isinstance(parsed, dict):
+            return False, 0, "订阅 YAML 根节点不是映射对象"
+        proxies = parsed.get("proxies")
+        providers = parsed.get("proxy-providers")
+        has_proxies = isinstance(proxies, list) and len(proxies) > 0
+        has_providers = isinstance(providers, dict) and len(providers) > 0
+        if not has_proxies and not has_providers:
+            return False, 0, "订阅 YAML 缺少非空的 proxies 或 proxy-providers 字段"
+        return True, (len(proxies) if isinstance(proxies, list) else 0), None
+
+    def _active_http_proxy_url(self) -> str | None:
+        active_key = self.apps.get_active_app()
+        if not active_key:
+            return None
+        ctrl = self.apps.controller_for(active_key, timeout=3.0)
+        try:
+            ports = ctrl.extract_proxy_ports(ctrl.get_configs())
+            mixed = int(ports.get("mixed_port") or 0)
+            http_p = int(ports.get("http_port") or 0)
+            if mixed > 0:
+                return f"http://127.0.0.1:{mixed}"
+            if http_p > 0:
+                return f"http://127.0.0.1:{http_p}"
+            return None
+        except Exception:
+            return None
+        finally:
+            ctrl.close()
+
+    def _download_subscription(
+        self,
+        url: str,
+        *,
+        user_agent: str,
+        via: str = "auto",
+        timeout: float = 15.0,
+    ) -> tuple[str, int, str]:
+        """按 via='auto'|'direct'|'proxy' 拉取并校验订阅 YAML，返回 (yaml_text, proxy_count, used_via)。"""
+        via_norm = (via or "auto").strip().lower()
+        if via_norm not in ("auto", "direct", "proxy"):
+            raise ProfileError(f"不支持的同步通道 via={via}（应为 auto/direct/proxy）")
+
+        proxy_url = self._active_http_proxy_url() if via_norm in ("auto", "proxy") else None
+        attempts: list[tuple[str, str | None]] = []
+        if via_norm == "direct":
+            attempts.append(("direct", None))
+        elif via_norm == "proxy":
+            if not proxy_url:
+                raise ProfileError("当前没有可用的本地代理端口，无法通过 proxy 通道同步订阅")
+            attempts.append(("proxy", proxy_url))
+        else:
+            attempts.append(("direct", None))
+            if proxy_url:
+                attempts.append(("proxy", proxy_url))
+
+        errors: list[str] = []
+        for channel, p_url in attempts:
+            sess = requests.Session()
+            sess.trust_env = False
+            if p_url:
+                sess.proxies = {"http": p_url, "https": p_url}
+            try:
+                resp = sess.get(
+                    url,
+                    headers={"User-Agent": user_agent},
+                    timeout=(5.0, timeout),
+                    allow_redirects=True,
+                )
+                if resp.status_code != 200:
+                    errors.append(f"{channel}: HTTP {resp.status_code}")
+                    continue
+                text = resp.content.decode("utf-8-sig", errors="replace")
+                valid, proxy_count, reason = self.validate_subscription_yaml(text)
+                if not valid:
+                    errors.append(f"{channel}: {reason}")
+                    continue
+                return text, proxy_count, channel
+            except requests.RequestException as exc:
+                errors.append(f"{channel}: {exc}")
+            finally:
+                sess.close()
+
+        raise ProfileError("同步订阅失败：" + "；".join(errors))
+
+    def sync_sub(
+        self,
+        name: str | None = None,
+        *,
+        via: str = "auto",
+        timeout: float = 15.0,
+        reload_client: bool = True,
+        minimized: bool = True,
+    ) -> dict[str, Any]:
+        """拉取指定（或当前活跃）订阅的最新配置 YAML，校验通过后原子覆盖并在必要时重载客户端。"""
+        query = (name or "").strip()
+        if not query:
+            active_name = self.active_subscription_name()
+            if not active_name:
+                raise ProfileError("未指定套餐名称，且当前无法识别正在使用的订阅套餐")
+            query = active_name
+
+        resolved_name, sub = self.resolve_sub_name(query)
+        target_app = str(sub.get("app") or "")
+        target_profile = str(sub["profile"]) if sub.get("profile") is not None else ""
+        if target_app not in self.config.apps:
+            raise ProfileError(f"套餐 {resolved_name} 指向未配置的软件：{target_app}")
+        if not target_profile:
+            raise ProfileError(f"套餐 {resolved_name} 缺少客户端 profile ID，不支持同步")
+
+        app_cfg = self.config.apps[target_app]
+        if not app_cfg.config_dir:
+            raise ProfileError(f"{app_cfg.name} 未配置 config_dir，无法定位订阅文件")
+        config_dir = Path(app_cfg.config_dir)
+
+        if target_app == "clash-verge":
+            meta = self._get_cv_remote_meta(config_dir, target_profile)
+        elif target_app == "flclash":
+            meta = self._get_flclash_remote_meta(config_dir, target_profile)
+        else:
+            raise ProfileError(f"暂不支持为 {target_app} 自动同步订阅")
+
+        if not meta:
+            raise ProfileError(f"在 {app_cfg.name} 中未找到套餐 {resolved_name}（profile={target_profile}）")
+        if meta.get("type") != "remote" or not meta.get("url"):
+            raise ProfileError(f"套餐 {resolved_name} 没有远程订阅 URL（可能为本地配置），无法同步")
+
+        yaml_text, proxy_count, used_via = self._download_subscription(
+            str(meta["url"]),
+            user_agent=str(meta["user_agent"]),
+            via=via,
+            timeout=timeout,
+        )
+
+        yaml_path = Path(meta["yaml_path"])
+        is_target_active = (
+            self.apps.is_running(target_app)
+            and self._current_profile_of(target_app) == target_profile
+        )
+
+        reloaded = False
+        if reload_client and is_target_active:
+            # 若目标客户端正使用该订阅：先停进程再原子替换 YAML，然后干净重启加载新配置
+            ok_exe, exe_err = check_file_accessible(app_cfg.exe_path)
+            if ok_exe:
+                sr = self.apps.stop_app(target_app, clean_system_proxy=False)
+                if not sr.get("stopped"):
+                    raise ProfileError(sr.get("error") or f"{app_cfg.name} 未能停止，无法重载新订阅")
+                atomic_write_text(yaml_path, yaml_text, backup_suffix=".bak")
+                lr = self.apps.start_app(target_app, timeout=35.0, minimized=minimized)
+                reloaded = bool(lr.get("ready") or (target_app == "flclash" and self.apps.is_running("flclash")))
+                if not reloaded:
+                    return {
+                        "ok": False,
+                        "subscription": resolved_name,
+                        "app": target_app,
+                        "profile": target_profile,
+                        "via": used_via,
+                        "proxy_count": proxy_count,
+                        "yaml_path": str(yaml_path),
+                        "reloaded": False,
+                        "error": lr.get("error") or f"已写入最新订阅，但重启 {app_cfg.name} 后未就绪",
+                    }
+            else:
+                atomic_write_text(yaml_path, yaml_text, backup_suffix=".bak")
+        else:
+            atomic_write_text(yaml_path, yaml_text, backup_suffix=".bak")
+
+        return {
+            "ok": True,
+            "subscription": resolved_name,
+            "app": target_app,
+            "profile": target_profile,
+            "via": used_via,
+            "proxy_count": proxy_count,
+            "yaml_path": str(yaml_path),
+            "reloaded": reloaded,
+        }

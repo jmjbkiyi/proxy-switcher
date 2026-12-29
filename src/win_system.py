@@ -297,3 +297,38 @@ def cleanup_dead_local_system_proxy(probe_port_fn: Callable[[str, int], bool]) -
         return {"cleaned": False, "active_server": server}
     ok = disable_system_proxy()
     return {"cleaned": ok, "previous_server": server}
+
+
+# --------------------------------------------------------------------------- #
+# Windows 键鼠空闲时长检测（人在电脑旁零打扰，离开后自动接管）
+# --------------------------------------------------------------------------- #
+def get_user_idle_seconds() -> float | None:
+    """返回距离用户最后一次键鼠输入的秒数；非 Windows 或无交互桌面时返回 None。"""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class LASTINPUTINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.UINT),
+                ("dwTime", wintypes.DWORD),
+            ]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+        user32.GetLastInputInfo.restype = wintypes.BOOL
+        kernel32.GetTickCount.argtypes = []
+        kernel32.GetTickCount.restype = wintypes.DWORD
+
+        lii = LASTINPUTINFO()
+        lii.cbSize = ctypes.sizeof(LASTINPUTINFO)
+        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+            return None
+        now_tick = int(kernel32.GetTickCount())
+        elapsed_ms = (now_tick - int(lii.dwTime)) & 0xFFFFFFFF
+        return elapsed_ms / 1000.0
+    except Exception:
+        return None

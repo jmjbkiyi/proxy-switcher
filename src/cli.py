@@ -185,6 +185,42 @@ def cmd_switch_sub(args: argparse.Namespace) -> None:
     emit(args, data, human)
 
 
+def cmd_sync_sub(args: argparse.Namespace) -> None:
+    svc = ProxyService()
+    if getattr(args, "all", False):
+        data = svc.sync_all_subs(via=args.via, reload_client=False)
+        if args.json:
+            emit(args, data)
+            return
+        lines = [
+            f"全部订阅同步完成：成功 {data['synced_count']}，跳过 {data['skipped_count']}，失败 {data['failed_count']}"
+        ]
+        for item in data.get("results", []):
+            if item.get("ok"):
+                lines.append(
+                    f"  ✓ {item.get('subscription')}（通道={item.get('via')}，{item.get('proxy_count', 0)} 个节点）"
+                )
+            else:
+                lines.append(f"  ✗ {item.get('subscription')}：{item.get('error')}")
+        emit(args, data, "\n".join(lines))
+        return
+
+    data = svc.sync_sub(
+        name=args.name or "",
+        via=args.via,
+        reload_client=not args.no_reload,
+    )
+    if data["ok"]:
+        sub_label = data.get("subscription") or args.name or "当前套餐"
+        reload_str = "，已重载客户端" if data.get("reloaded") else ""
+        human = (
+            f"已同步订阅：{sub_label}（通道={data.get('via')}，共 {data.get('proxy_count', 0)} 个节点{reload_str}）"
+        )
+    else:
+        human = f"同步订阅失败：{data.get('error')}"
+    emit(args, data, human)
+
+
 def cmd_list_nodes(args: argparse.Namespace) -> None:
     svc = ProxyService()
     data = svc.list_nodes(
@@ -412,6 +448,54 @@ def cmd_config_show(args: argparse.Namespace) -> None:
     emit(args, svc.config_show())
 
 
+def cmd_watchdog(args: argparse.Namespace) -> None:
+    from src import watchdog as wd
+
+    action = args.watchdog_action
+    if action == "run":
+        watchdog = wd.ProxyWatchdog()
+        try:
+            data = watchdog.run(
+                once=getattr(args, "once", False),
+                ignore_idle=getattr(args, "ignore_idle", False),
+            )
+        finally:
+            watchdog.close()
+    elif action == "start":
+        data = wd.start_watchdog()
+    elif action == "stop":
+        data = wd.stop_watchdog()
+    elif action == "status":
+        data = {"ok": True, **wd.read_watchdog_state()}
+    elif action == "install":
+        data = wd.install_watchdog_autostart(auto_start=not getattr(args, "no_start", False))
+    elif action == "uninstall":
+        data = wd.uninstall_watchdog_autostart()
+    else:
+        fail(args, f"未知 watchdog 操作：{action}")
+        return
+
+    if args.json:
+        emit(args, data)
+        return
+    if not data.get("ok", True):
+        emit(args, data, f"watchdog 操作失败：{data.get('error')}")
+        return
+    if action == "status":
+        human = (
+            f"Watchdog：{'运行中' if data.get('running') else '未运行'}  "
+            f"PID={data.get('pid') or '-'}  健康状态={data.get('health_state') or '-'}\n"
+            f"最后巡检={data.get('last_check_at') or '-'}  "
+            f"连续失败={data.get('consecutive_failures', 0)}  "
+            f"逃生舱={'是' if data.get('in_emergency_mode') else '否'}"
+        )
+    elif action == "run":
+        human = f"巡检完成：{data.get('action')}（{data.get('health_state')}）"
+    else:
+        human = json.dumps(data, ensure_ascii=False, indent=2)
+    emit(args, data, human)
+
+
 # --------------------------------------------------------------------------- #
 # argparse
 # --------------------------------------------------------------------------- #
@@ -450,6 +534,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("switch-sub", help="切换订阅套餐（支持模糊匹配、跨软件切换与零重启短路）")
     sp.add_argument("name", help="套餐名称或唯一关键词")
     sp.set_defaults(func=cmd_switch_sub)
+
+    sp = sub.add_parser("sync-sub", help="拉取远程订阅最新配置 YAML 并安全覆盖重载（默认同步当前活跃套餐）")
+    sp.add_argument("name", nargs="?", default="", help="套餐名称或唯一关键词（省略则同步当前活跃套餐）")
+    sp.add_argument("--all", action="store_true", help="同步所有远程订阅（静默落盘，不重启当前客户端）")
+    sp.add_argument("--via", choices=["auto", "direct", "proxy"], default="auto", help="拉取通道（默认 auto：先直连失败再借道代理）")
+    sp.add_argument("--no-reload", action="store_true", help="仅写入本地配置文件，不重启重载客户端")
+    sp.set_defaults(func=cmd_sync_sub)
 
     sp = sub.add_parser("list-nodes", help="列出某组可选节点（默认过滤流量/到期伪节点）")
     sp.add_argument("--group", help="代理组名（默认智能识别当前生效主组）")
@@ -499,6 +590,27 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--timeout", type=float, default=8.0, help="请求超时秒数（默认 8.0）")
     sp.add_argument("--app", help="指定软件（默认当前活跃）")
     sp.set_defaults(func=cmd_verify)
+
+    sp = sub.add_parser("watchdog", help="无人值守断网自愈守护：巡检、后台启停与开机自启")
+    wd_sub = sp.add_subparsers(dest="watchdog_action", required=True)
+    wd_run = wd_sub.add_parser("run", help="前台运行守护循环；--once 仅执行一次巡检")
+    wd_run.add_argument("--once", action="store_true", help="仅执行一次巡检后退出")
+    wd_run.add_argument("--ignore-idle", action="store_true", help="单次巡检时忽略键鼠空闲时长限制")
+    wd_run.set_defaults(func=cmd_watchdog)
+    for wd_action, wd_help in (
+        ("start", "后台无窗口启动守护进程（幂等）"),
+        ("stop", "优雅停止后台守护进程"),
+        ("status", "查看守护状态与最近自愈事件"),
+        ("uninstall", "移除 Windows 登录自启计划任务"),
+    ):
+        wd_parser = wd_sub.add_parser(wd_action, help=wd_help)
+        wd_parser.set_defaults(func=cmd_watchdog)
+    wd_install = wd_sub.add_parser("install", help="注册 Windows 登录自启计划任务并立即后台启动")
+    wd_install.add_argument("--no-start", action="store_true", help="仅注册计划任务，不立即启动后台守护")
+    wd_install.set_defaults(func=cmd_watchdog)
+    for wd_parser in wd_sub.choices.values():
+        wd_parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    sp.set_defaults(func=cmd_watchdog)
 
     for _sp in sub.choices.values():
         _sp.add_argument("--json", action="store_true", help=argparse.SUPPRESS)

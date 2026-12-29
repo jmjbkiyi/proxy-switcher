@@ -24,7 +24,8 @@ Agent 会依次完成状态检查、节点测速与切换、旧连接清理和�
 | 节点切换与智能择优 | 模糊匹配节点、过滤流量与到期公告伪节点、按地区并发测速并选择最低延迟可用节点 |
 | 出站模式与 TUN | 支持 Rule / Global / Direct；切换后默认清理旧长连接，让新配置立即生效 |
 | 真实网络验证 | 返回本地代理端口和环境变量，实测目标 URL 的状态码、延迟、出口 IP 与所属国家 |
-| CLI + MCP 双入口 | CLI 适合具备 Shell 调用能力的 Agent 与脚本；MCP Server 通过 stdio 提供 14 个结构化工具 |
+| CLI + MCP 双入口 | CLI 适合具备 Shell 调用能力的 Agent 与脚本；MCP Server 通过 stdio 提供 19 个结构化工具 |
+| 断网自愈守护 | 区分物理宽带断网与代理死锁，按换节点、换订阅、逃生舱三级自愈，防止外出时 Global+TUN 失联 |
 | 凭据保护 | Controller 仅监听回环地址；JSON 与 MCP 输出自动脱敏；真实配置默认不进入 Git |
 
 ## 支持环境
@@ -140,6 +141,7 @@ proxy-switcher --json status
 | `stop-app [APP]` | 停止指定软件；省略参数或使用 `all` 时停止全部，并清理残留系统代理 |
 | `list-subs` | 列出实时同步的订阅套餐及激活状态 |
 | `switch-sub NAME` | 按完整名称或唯一关键词切换订阅套餐 |
+| `sync-sub [NAME] [--all] [--via V]` | 拉取远程订阅最新 YAML（加 `--all` 同步全部订阅，支持 `auto`/`direct`/`proxy`） |
 | `list-nodes [--group G] [--all]` | 列出可选节点；`--all` 包含默认过滤的公告伪节点 |
 | `switch-node NODE [--group G]` | 切换节点；默认清理旧连接，`--keep-connections` 可保留 |
 | `best-node [--region R] [--url U]` | 按地区或关键词并发测速并自动切换最优节点 |
@@ -151,12 +153,73 @@ proxy-switcher --json status
 | `init` | 自动发现并安全补全本地配置 |
 | `enable-controller` | 配置 External Controller；支持 `--app`、`--port`、`--secret` |
 | `config-show` | 查看当前配置，Secret 自动脱敏 |
+| `watchdog run [--once]` | 前台运行自愈守护；`--once` 仅执行一次巡检 |
+| `watchdog start / stop / status` | 后台无窗口启动、优雅停止、查看健康状态与最近自愈事件 |
+| `watchdog install / uninstall` | 注册或移除 Windows 登录自启计划任务 |
 
 智能择优还支持 `--keyword`、`--group`、`--timeout`、`--dry-run` 等参数。例如，只筛选 IPLC 节点并测速、不实际切换：
 
 ```powershell
 proxy-switcher best-node --region JP --keyword IPLC --dry-run
 ```
+
+## 外出防失联自愈守护（Watchdog）
+
+当电脑无人值守且处于 `Global + TUN` 时，节点超时可能让远程控制软件也一起断网。Watchdog 每 15 秒巡检一次，支持**人在电脑旁零打扰**（通过 Windows `GetLastInputInfo` 检测键鼠空闲时长，默认离开超过 **3 分钟** 才自动接管；设为 `0` 可全天候接管），并先通过 Mihomo 的 `DIRECT` 出站访问国内探针确认物理宽带是否存活：
+
+1. **Stage 1：同订阅换节点**：优先选择与原节点相同地区的可用节点，失败后扩大到全组，并清理旧连接。
+2. **Stage 1.5：直连同步当前订阅**：当前订阅所有节点全超时时（如机场换 IP/端口），自动直连拉取最新订阅 YAML（严格校验防写坏，带 10 分钟同步冷却），重载后再择优。
+3. **Stage 2：跨订阅故障转移**：同步后仍不可用时，优先尝试同客户端的其他备用套餐，测出活节点后再恢复原模式与 TUN。
+4. **Stage 3：逃生舱**：所有套餐均不可用或内核卡死时，强制退回 `rule`、关闭 TUN；Controller 无响应则停止代理并清理系统代理。之后进入 5 → 15 → 30 分钟指数退避冷却，只有节点连续两次低延迟恢复才退出应急状态。默认保持安全的 `rule`，不会擅自重开 `Global + TUN`。
+
+如果 `DIRECT` 国内探针也全部失败，状态记为 `isp_offline`，Watchdog 不会切节点、切套餐、重启客户端或修改 TUN。
+
+```powershell
+# 一键注册 Windows 登录自启并立即在后台无窗口启动（管理员 PowerShell 下自动获得最高权限）
+proxy-switcher watchdog install
+proxy-switcher watchdog status
+
+# 调试：只执行一次巡检，输出动作与健康状态
+proxy-switcher watchdog run --once --ignore-idle --json
+
+# 手动同步当前订阅或指定订阅
+proxy-switcher sync-sub
+proxy-switcher sync-sub "示例订阅A" --via direct
+
+# 停止守护 / 取消自启
+proxy-switcher watchdog stop
+proxy-switcher watchdog uninstall
+```
+
+运行文件位于 `~/.proxy-switcher/`：`watchdog.lock` 防止多开，`watchdog.log` 最多保留 2 MiB × 4 个文件，`watchdog_state.json` 原子记录健康状态和最近 20 条自愈事件。普通 `status` / `proxy_status` 也会附带 `watchdog.running` 与 `watchdog.health_state`。
+
+可在 `config.json` 调整下列默认值；未配置时也能直接运行：
+
+```json
+{
+  "tun_exclude_cidrs": ["100.64.0.0/10"],
+  "watchdog": {
+    "interval_sec": 15,
+    "fail_threshold": 3,
+    "cooldown_sec": 180,
+    "only_when_idle_sec": 180,
+    "probe_url": "https://www.gstatic.com/generate_204",
+    "backup_probe_url": "https://cp.cloudflare.com/generate_204",
+    "domestic_canary_urls": [
+      "http://connect.rom.miui.com/generate_204",
+      "http://wifi.vivo.com.cn/generate_204"
+    ],
+    "enable_sub_sync": true,
+    "sync_all_on_recovery": true,
+    "sync_cooldown_sec": 600,
+    "enable_sub_failover": true,
+    "enable_escape_hatch": true,
+    "restore_global_after_emergency": false
+  }
+}
+```
+
+`tun_exclude_cidrs` 会在开启 TUN 时合并进 `route-exclude-address` 与 `inet4-route-exclude-address`，保留原配置并去重。默认的 `100.64.0.0/10` 为 Tailscale / CGNAT 保留直连救生通道；如确认节点恢复后仍需自动恢复外出前的 Global+TUN，才将 `restore_global_after_emergency` 改为 `true`。
 
 ## MCP 接入
 
@@ -201,10 +264,11 @@ proxy-switcher best-node --region JP --keyword IPLC --dry-run
 | --- | --- |
 | 状态与诊断 | `proxy_status`、`list_apps`、`detect` |
 | 客户端控制 | `switch_app`、`stop_app` |
-| 订阅管理 | `list_subscriptions`、`switch_subscription` |
+| 订阅管理 | `list_subscriptions`、`switch_subscription`、`sync_subscription` |
 | 节点查询与切换 | `list_nodes`、`switch_node`、`select_best_node`、`test_node` |
 | 模式与 TUN | `set_mode`、`set_tun` |
 | 网络验证 | `verify_connectivity` |
+| 自愈守护 | `watchdog_status`、`start_watchdog`、`stop_watchdog`、`run_watchdog_check` |
 
 每个工具都返回 JSON 字符串：成功包含 `"ok": true`，失败包含 `"ok": false` 和 `error`。
 
@@ -233,6 +297,8 @@ proxy-switcher best-node --region JP --keyword IPLC --dry-run
 | `apps.*.extra_processes` | 停止客户端时需要一并清理的内核进程；常见进程已内置 |
 | `subscriptions` | 订阅名称、所属客户端和 Profile 标识；列表会与客户端实时状态同步 |
 | `default_group` | 默认代理组；Rule 模式下也会结合规则路由自动识别真实主代理组 |
+| `tun_exclude_cidrs` | 开启 TUN 时合并的路由排除网段；默认保留 `100.64.0.0/10` 直连通道 |
+| `watchdog` | 巡检间隔、失败阈值、探测 URL、跨订阅切换与逃生舱等自愈参数 |
 
 真实 `config.json` 已通过 [.gitignore](.gitignore) 排除。不要将其强制提交到公开仓库，也不要把真实 Secret 写入 Issue、日志或截图。
 

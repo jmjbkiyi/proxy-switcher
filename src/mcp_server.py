@@ -89,6 +89,15 @@ def switch_subscription(name: str) -> str:
 
 
 @mcp.tool()
+def sync_subscription(name: str = "", via: str = "auto") -> str:
+    """拉取远程订阅最新配置 YAML 并安全校验覆盖（应对机场换 IP/端口导致节点全超时）。
+
+    参数 name: 套餐名称或唯一关键词；留空同步当前活跃套餐；传 "all" 同步全部远程订阅。via: "auto"/"direct"/"proxy"。
+    """
+    return _call(lambda s: s.sync_sub(name=name, via=via))
+
+
+@mcp.tool()
 def list_nodes(group: str = "", app: str = "", include_info: bool = False) -> str:
     """列出指定代理组的可选节点及当前选中/实际落地节点（默认自动过滤剩余流量、到期时间等公告伪节点）。
 
@@ -184,6 +193,49 @@ def verify_connectivity(
 def detect() -> str:
     """探测当前环境：各软件运行状态、controller 可达性、鉴权状态、系统代理与自动发现结果（密钥已脱敏）。用于排查问题。"""
     return _call(lambda s: s.detect())
+
+
+def _watchdog_call(operation: str) -> str:
+    try:
+        from src import watchdog as wd
+
+        if operation == "status":
+            result = {"ok": True, **wd.read_watchdog_state()}
+        elif operation == "start":
+            result = wd.start_watchdog()
+        elif operation == "stop":
+            result = wd.stop_watchdog()
+        elif operation == "check":
+            result = wd.run_watchdog_check()
+        else:
+            result = {"ok": False, "error": f"未知 watchdog 操作：{operation}"}
+        return _dumps(result)
+    except Exception as e:  # noqa: BLE001
+        return _dumps({"ok": False, "error": f"watchdog 操作失败：{e}"})
+
+
+@mcp.tool()
+def watchdog_status() -> str:
+    """查看无人值守自愈守护进程的运行状态、最后巡检健康状态、连续失败次数与最近 20 条自愈事件。"""
+    return _watchdog_call("status")
+
+
+@mcp.tool()
+def start_watchdog() -> str:
+    """在 Windows 后台无窗口启动断网自愈守护进程；若已运行则幂等返回当前 PID。"""
+    return _watchdog_call("start")
+
+
+@mcp.tool()
+def stop_watchdog() -> str:
+    """优雅停止后台断网自愈守护进程并清理锁与停止标志。"""
+    return _watchdog_call("stop")
+
+
+@mcp.tool()
+def run_watchdog_check() -> str:
+    """立即执行一次 watchdog 巡检与必要的分级自愈，不启动常驻后台进程。"""
+    return _watchdog_call("check")
 
 
 def main() -> None:

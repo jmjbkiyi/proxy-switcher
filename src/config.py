@@ -49,6 +49,62 @@ class ConfigError(Exception):
     """配置文件格式或内容错误。"""
 
 
+# --------------------------------------------------------------------------- #
+# 无人值守断网自愈守护（Watchdog）默认配置
+# --------------------------------------------------------------------------- #
+DEFAULT_WATCHDOG_CONFIG: dict[str, Any] = {
+    "interval_sec": 15,                # 巡检间隔（秒）
+    "fail_threshold": 3,               # 连续失败多少次触发自愈（防抖）
+    "cooldown_sec": 180,               # L2/L3 重型自愈后的冷却时间（秒，指数退避上限 1800）
+    "only_when_idle_sec": 180,         # 键鼠空闲超过多少秒才允许自动自愈（0 表示全天候接管，默认 3 分钟）
+    "probe_url": "https://www.gstatic.com/generate_204",
+    "backup_probe_url": "https://cp.cloudflare.com/generate_204",
+    "domestic_canary_urls": [
+        "http://connect.rom.miui.com/generate_204",
+        "http://wifi.vivo.com.cn/generate_204",
+    ],
+    "enable_sub_sync": True,           # 是否允许 L1.5 拉取最新订阅配置
+    "sync_all_on_recovery": True,      # 超时重新找到可用节点后，是否立即静默同步所有订阅
+    "sync_cooldown_sec": 600,          # 同一订阅两次自动同步的最小间隔（秒，默认 10 分钟）
+    "enable_sub_failover": True,       # 是否允许 L2 跨订阅切换
+    "enable_escape_hatch": True,       # 是否允许 L3 终极保命降级
+    "restore_global_after_emergency": False,  # 逃生舱恢复后是否自动重开 Global（默认保持 rule 安全态）
+}
+
+# TUN 路由救生白名单默认值：保留 Tailscale / CGNAT 直连救生通道
+DEFAULT_TUN_EXCLUDE_CIDRS: list[str] = ["100.64.0.0/10"]
+
+
+def _merge_watchdog_defaults(raw: Any) -> dict[str, Any]:
+    """把用户配置的 watchdog 字段合并到默认值上，并对关键字段做类型纠正，缺省也能直接运行。"""
+    out: dict[str, Any] = dict(DEFAULT_WATCHDOG_CONFIG)
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            out[k] = v
+    for int_key in (
+        "interval_sec",
+        "fail_threshold",
+        "cooldown_sec",
+        "only_when_idle_sec",
+        "sync_cooldown_sec",
+    ):
+        try:
+            out[int_key] = max(0, int(out[int_key]))
+        except (TypeError, ValueError):
+            out[int_key] = DEFAULT_WATCHDOG_CONFIG[int_key]
+    if not isinstance(out.get("domestic_canary_urls"), list):
+        out["domestic_canary_urls"] = list(DEFAULT_WATCHDOG_CONFIG["domestic_canary_urls"])
+    for bool_key in (
+        "enable_sub_sync",
+        "sync_all_on_recovery",
+        "enable_sub_failover",
+        "enable_escape_hatch",
+        "restore_global_after_emergency",
+    ):
+        out[bool_key] = bool(out.get(bool_key, DEFAULT_WATCHDOG_CONFIG[bool_key]))
+    return out
+
+
 def config_path() -> Path:
     """返回当前应使用的配置文件路径（用户级优先）。"""
     return USER_CONFIG if safe_exists(USER_CONFIG) else PROJECT_CONFIG
@@ -112,6 +168,14 @@ class Config:
         }
         self.subscriptions: dict[str, dict[str, Any]] = dict(data.get("subscriptions") or {})
         self.default_group: str = str(data.get("default_group") or "PROXY")
+        # TUN 路由救生白名单：仅当用户显式配置时使用其值（允许空列表禁用），否则采用默认值
+        raw_tun_excl = data.get("tun_exclude_cidrs")
+        if isinstance(raw_tun_excl, list):
+            self.tun_exclude_cidrs: list[str] = [str(x) for x in raw_tun_excl if str(x).strip()]
+        else:
+            self.tun_exclude_cidrs = list(DEFAULT_TUN_EXCLUDE_CIDRS)
+        # 无人值守断网自愈守护配置
+        self.watchdog: dict[str, Any] = _merge_watchdog_defaults(data.get("watchdog"))
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> "Config":
@@ -140,6 +204,8 @@ class Config:
             "apps": {k: v.to_dict() for k, v in self.apps.items()},
             "subscriptions": self.subscriptions,
             "default_group": self.default_group,
+            "tun_exclude_cidrs": list(self.tun_exclude_cidrs),
+            "watchdog": dict(self.watchdog),
         }
 
     def to_redacted_dict(self) -> dict[str, Any]:

@@ -35,5 +35,26 @@
       "profile": "123456789012345678"
     }
   },
-  "default_group": "PROXY"
+  "default_group": "PROXY",
+  "tun_exclude_cidrs": [
+    "100.64.0.0/10"
+  ],
+  "watchdog": {
+    "interval_sec": 15,
+    "fail_threshold": 3,
+    "cooldown_sec": 180,
+    "only_when_idle_sec": 180,
+    "probe_url": "https://www.gstatic.com/generate_204",
+    "backup_probe_url": "https://cp.cloudflare.com/generate_204",
+    "domestic_canary_urls": [
+      "http://connect.rom.miui.com/generate_204",
+      "http://wifi.vivo.com.cn/generate_204"
+    ],
+    "enable_sub_sync": true,
+    "sync_all_on_recovery": true,
+    "sync_cooldown_sec": 600,
+    "enable_sub_failover": true,
+    "enable_escape_hatch": true,
+    "restore_global_after_emergency": false
+  }
 }

@@ -24,3 +24,8 @@ htmlcov/
 .vscode/
 Thumbs.db
 .DS_Store
+
+# 本地代理订阅切换规则与个人交接快照（仅本机生效，不提交）
+.trae/rules/proxy-subscription-failover.md
+HANDOFF.md
+.screenshots/

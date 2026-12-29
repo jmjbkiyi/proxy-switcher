@@ -25,6 +25,23 @@ from .utils import fuzzy_resolve, is_builtin_node, is_info_node, redact_secrets,
 from .win_system import get_system_proxy
 
 
+def _watchdog_summary() -> dict[str, Any]:
+    """读取守护进程状态摘要（惰性导入避免循环依赖；失败时返回安全默认值）。"""
+    try:
+        from .watchdog import read_watchdog_state
+
+        st = read_watchdog_state()
+        return {
+            "running": bool(st.get("running")),
+            "health_state": st.get("health_state"),
+            "pid": st.get("pid"),
+            "last_check_at": st.get("last_check_at"),
+            "in_emergency_mode": bool(st.get("in_emergency_mode")),
+        }
+    except Exception:
+        return {"running": False, "health_state": None}
+
+
 class ProxyService:
     def __init__(self, config: Config | None = None, cfg_path: str | Path | None = None):
         self.cfg_path = Path(cfg_path) if cfg_path else None
@@ -64,6 +81,7 @@ class ProxyService:
         active_key, conflicts = self.apps.get_active_with_conflict()
         effective_key = target_key or active_key
         sys_proxy = get_system_proxy()
+        watchdog = _watchdog_summary()
 
         try:
             key, ctrl = self.apps.require_active_controller(effective_key)
@@ -74,6 +92,7 @@ class ProxyService:
                 "message": str(e),
                 "system_proxy": sys_proxy,
                 "apps": probe_environment(self.cfg),
+                "watchdog": watchdog,
             }
 
         try:
@@ -89,6 +108,7 @@ class ProxyService:
             "active_subscription": active_sub,
             **st,
             "system_proxy": sys_proxy,
+            "watchdog": watchdog,
         }
         other_conflicts = [c for c in conflicts if c != key]
         if other_conflicts:
@@ -146,6 +166,65 @@ class ProxyService:
             return {"ok": bool(r.get("ok")), **r}
         except (ProfileError, ControllerError) as e:
             return {"ok": False, "error": str(e)}
+
+    def sync_sub(
+        self,
+        name: str = "",
+        *,
+        via: str = "auto",
+        timeout: float = 15.0,
+        reload_client: bool = True,
+    ) -> dict[str, Any]:
+        if (name or "").strip().lower() in ("all", "__all__", "*"):
+            return self.sync_all_subs(via=via, timeout=timeout, reload_client=False)
+        try:
+            r = self.profiles.sync_sub(
+                name or None,
+                via=via,
+                timeout=timeout,
+                reload_client=reload_client,
+            )
+            return {"ok": bool(r.get("ok")), **r}
+        except (ProfileError, ControllerError) as e:
+            return {"ok": False, "error": str(e)}
+
+    def sync_all_subs(
+        self,
+        *,
+        via: str = "auto",
+        timeout: float = 15.0,
+        reload_client: bool = False,
+    ) -> dict[str, Any]:
+        """依次同步所有远程订阅套餐（默认不重启客户端，避免连续打断当前连接）。"""
+        subs = self.profiles.list_subs()
+        results: list[dict[str, Any]] = []
+        synced_count = 0
+        skipped_count = 0
+        failed_count = 0
+        for sub in subs:
+            if not sub.get("exists", True):
+                continue
+            name = str(sub.get("name") or "").strip()
+            if not name:
+                continue
+            r = self.sync_sub(name, via=via, timeout=timeout, reload_client=reload_client)
+            if r.get("ok"):
+                synced_count += 1
+                results.append(r)
+            else:
+                err = str(r.get("error") or "")
+                if "没有远程订阅 URL" in err or "本地配置" in err:
+                    skipped_count += 1
+                else:
+                    failed_count += 1
+                    results.append({"ok": False, "subscription": name, "error": err})
+        return {
+            "ok": synced_count > 0 or failed_count == 0,
+            "synced_count": synced_count,
+            "skipped_count": skipped_count,
+            "failed_count": failed_count,
+            "results": results,
+        }
 
     # ------------------------------------------------------------------ #
     # 3. 节点查询、切换、并发测速与一键智能择优
@@ -428,7 +507,7 @@ class ProxyService:
         target_app = self.resolve_app_key(app) if app else None
         key, ctrl = self.apps.require_active_controller(target_app)
         try:
-            ctrl.set_tun(enable)
+            ctrl.set_tun(enable, exclude_cidrs=self.cfg.tun_exclude_cidrs)
             now = ctrl.get_tun_enabled()
             return {"ok": True, "app": key, "tun_enabled": now}
         except ControllerError as e:
@@ -590,6 +669,9 @@ class ProxyService:
             "apps": apps,
             "subscriptions": subs,
             "default_group": dg,
+            # init 只补全客户端信息，不覆盖用户手动设置的救生网段与守护参数。
+            "tun_exclude_cidrs": list(self.cfg.tun_exclude_cidrs),
+            "watchdog": dict(self.cfg.watchdog),
         })
         saved = new_cfg.save(self.cfg_path)
         self.cfg = new_cfg

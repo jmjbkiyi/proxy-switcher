@@ -205,8 +205,41 @@ class MihomoController:
         tun = cfg.get("tun") or {}
         return bool(tun.get("enable")) if isinstance(tun, dict) else False
 
-    def set_tun(self, enable: bool) -> None:
-        """切换 TUN 开关；开启时若原配置缺少路由字段，自动补齐安全默认值确保流量真正进入网卡。"""
+    @staticmethod
+    def _merge_route_excludes(tun: dict[str, Any], exclude_cidrs: list[str] | None) -> None:
+        """合并救生白名单 CIDR；IPv6 只进入通用字段，IPv4 专用字段须原本已启用。"""
+        if not exclude_cidrs:
+            return
+        extras = [str(c).strip() for c in exclude_cidrs if str(c).strip()]
+        if not extras:
+            return
+
+        def merge(field: str, candidates: list[str]) -> None:
+            existing = tun.get(field)
+            merged: list[str] = []
+            if isinstance(existing, list):
+                for item in existing:
+                    value = str(item)
+                    if value and value not in merged:
+                        merged.append(value)
+            for cidr in candidates:
+                if cidr not in merged:
+                    merged.append(cidr)
+            tun[field] = merged
+
+        merge("route-exclude-address", extras)
+        if tun.get("inet4-route-exclude-address"):
+            merge(
+                "inet4-route-exclude-address",
+                [cidr for cidr in extras if ":" not in cidr],
+            )
+
+    def set_tun(self, enable: bool, *, exclude_cidrs: list[str] | None = None) -> None:
+        """切换 TUN 开关；开启时若原配置缺少路由字段，自动补齐安全默认值确保流量真正进入网卡。
+
+        exclude_cidrs：TUN 路由救生白名单（如 100.64.0.0/10 保留 Tailscale/CGNAT 直连通道），
+        双栈网段合并到 route-exclude-address；仅已启用的 inet4 字段追加纯 IPv4 网段。
+        """
         try:
             current = self.get_configs().get("tun") or {}
         except ControllerError:
@@ -224,6 +257,7 @@ class MihomoController:
                 tun["auto-detect-interface"] = True
             if not tun.get("dns-hijack"):
                 tun["dns-hijack"] = ["any:53"]
+            self._merge_route_excludes(tun, exclude_cidrs)
         self.patch_configs({"tun": tun})
 
     # ------------------------------------------------------------------ #
@@ -468,15 +502,17 @@ class MihomoController:
         *,
         url: str = "https://www.gstatic.com/generate_204",
         timeout: int = 5000,
+        http_timeout: float | None = None,
     ) -> dict[str, Any]:
         """测试单个节点延迟，返回 {"node": name, "delay": ms, "ok": bool}。"""
+        req_timeout = http_timeout if http_timeout is not None else timeout / 1000.0 + 3.0
         try:
             data = (
                 self._request(
                     "GET",
                     f"/proxies/{quote(name, safe='')}/delay",
                     params={"url": url, "timeout": timeout},
-                    timeout=timeout / 1000.0 + 3.0,
+                    timeout=req_timeout,
                 )
                 or {}
             )
