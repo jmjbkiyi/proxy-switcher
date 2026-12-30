@@ -382,6 +382,43 @@ class TestManagersAndService(unittest.TestCase):
                 self.assertTrue(best_out["ok"])
                 self.assertTrue(best_out["dry_run"])
 
+    def test_init_config_keeps_live_subs_dynamic_and_prunes_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg, cv_dir, fc_dir = _build_fixture_env(Path(tmp))
+            cfg.subscriptions["手动本地订阅"] = {
+                "app": "clash-verge",
+                "config_path": str(Path(tmp) / "custom.yaml"),
+            }
+            cfg_file = Path(tmp) / "config.json"
+            cfg.save(cfg_file)
+            svc = ProxyService(cfg, cfg_file)
+
+            fake_discovered = {
+                "apps": {
+                    "clash-verge": {"config_dir": str(cv_dir)},
+                    "flclash": {"config_dir": str(fc_dir)},
+                },
+                "subscriptions": {
+                    "快雷GO": {"app": "clash-verge", "profile": "uid_kuailei"},
+                    "CuteCloud": {"app": "flclash", "profile": "1001"},
+                    "新增实时订阅": {"app": "flclash", "profile": "2002"},
+                },
+                "default_group": "PROXY",
+            }
+            with patch("src.service.auto_discover", return_value=fake_discovered):
+                res = svc.init_config()
+
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["live_subscriptions_count"], 3)
+            self.assertIn("已删旧套餐", res["pruned_subscriptions"])
+            saved_subs = res["config"]["subscriptions"]
+            # 已删除的僵尸记录被移除
+            self.assertNotIn("已删旧套餐", saved_subs)
+            # 手动 config_path 订阅被保留
+            self.assertIn("手动本地订阅", saved_subs)
+            # 新发现的客户端实时订阅不再固化写入 config.json
+            self.assertNotIn("新增实时订阅", saved_subs)
+
 
 if __name__ == "__main__":
     unittest.main()

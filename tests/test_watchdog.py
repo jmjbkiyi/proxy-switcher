@@ -759,6 +759,7 @@ class TestProxyWatchdog(unittest.TestCase):
 
             service.sync_sub.side_effect = fake_sync
             watchdog = self._watchdog(tmp, service)
+            watchdog._last_sync_at["已删除历史别名"] = 12345.0
             watchdog.run_once()
             watchdog.run_once()
             res = watchdog.run_once()
@@ -769,6 +770,7 @@ class TestProxyWatchdog(unittest.TestCase):
             self.assertEqual(post["synced"], ["快雷GO", "FSCloud"])
             self.assertEqual(post["skipped"], ["本地自建"])
             self.assertEqual(post["failed"], [])
+            self.assertNotIn("已删除历史别名", watchdog._last_sync_at)
 
             # 冷却期内再次恢复不会重复同步
             service.sync_sub.reset_mock()

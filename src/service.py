@@ -656,9 +656,35 @@ class ProxyService:
                 merged["extra_processes"] = ep_merged
             apps[key] = merged
 
-        subs = dict(self.cfg.subscriptions)
-        for k, v in discovered.get("subscriptions", {}).items():
-            subs.setdefault(k, v)
+        # 不把 FlClash / Clash Verge 的实时订阅固化进 config.json（避免增删/重导入后残留僵尸记录与重名冲突）；
+        # 仅保留手动配置 config_path 的自定义条目，并自动清理已在客户端删除的旧静态条目。
+        live_by_app_profile: set[tuple[str, str]] = {
+            (str(v.get("app") or ""), str(v.get("profile") or ""))
+            for v in (discovered.get("subscriptions") or {}).values()
+            if isinstance(v, dict) and v.get("app") and v.get("profile") is not None
+        }
+        discovered_apps_with_store = {
+            k for k, dapp in (discovered.get("apps") or {}).items()
+            if isinstance(dapp, dict) and dapp.get("config_dir")
+        }
+        subs: dict[str, dict[str, Any]] = {}
+        pruned_subs: list[str] = []
+        for k, v in self.cfg.subscriptions.items():
+            if not isinstance(v, dict):
+                pruned_subs.append(k)
+                continue
+            if v.get("config_path"):
+                subs[k] = v
+                continue
+            app_key = str(v.get("app") or "")
+            prof = str(v.get("profile") or "") if v.get("profile") is not None else ""
+            if app_key in ("clash-verge", "flclash") and prof:
+                if app_key in discovered_apps_with_store and (app_key, prof) not in live_by_app_profile:
+                    pruned_subs.append(k)
+                else:
+                    subs[k] = v
+            else:
+                subs[k] = v
 
         # 若原配置误写了 GLOBAL，自动纠正回 PROXY
         dg = self.cfg.default_group
@@ -675,10 +701,14 @@ class ProxyService:
         })
         saved = new_cfg.save(self.cfg_path)
         self.cfg = new_cfg
+        self.apps = AppManager(new_cfg)
+        self.profiles = ProfileManager(new_cfg, self.apps)
         return {
             "ok": True,
             "config_path": str(saved),
             "config": new_cfg.to_redacted_dict(),
+            "live_subscriptions_count": len(live_by_app_profile),
+            "pruned_subscriptions": pruned_subs,
             "warnings": new_cfg.warnings(),
         }
 

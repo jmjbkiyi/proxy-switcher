@@ -889,6 +889,16 @@ class ProxyWatchdog:
         if not subscriptions:
             return None
 
+        # 顺手清理已删除/重命名的历史订阅同步时间戳，避免状态文件残留僵尸 key。
+        live_names = {
+            str(sub.get("name") or "").strip()
+            for sub in subscriptions
+            if sub.get("exists", True) and str(sub.get("name") or "").strip()
+        }
+        stale_keys = [k for k in self._last_sync_at if k not in live_names]
+        for k in stale_keys:
+            self._last_sync_at.pop(k, None)
+
         sync_cd = int(self.options.get("sync_cooldown_sec", 600) or 0)
         now_ts = time.time()
         synced: list[str] = []
